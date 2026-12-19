@@ -1,22 +1,23 @@
-# Ekrandan Hayata — Web Uyarlaması
+# Ekrandan Hayata — Web Uygulaması (Node.js + SQLite)
 
-Bu klasör, BMAPP-main mobil uygulamasının HTML/CSS/JavaScript ile hazırlanmış, tarayıcıda çalışan web uyarlamasıdır.
+Bu klasör, bağımlılıkla mücadele farkındalık projesi için hazırlanmış ve tüm cihazların tek bir **SQLite** veritabanını paylaşmasını sağlayan Node.js tabanlı web uygulamasıdır.
 
 ## Çalıştırma
-- `index.html` dosyasını tarayıcıda açın. İsterseniz klasörde `python -m http.server 8000` komutunu çalıştırıp `http://localhost:8000` adresine gidin.
-- İnternet bağlantısı varsa Google Fonts üzerinden Baloo 2 ve Nunito yazı tipleri yüklenir; bağlantı yoksa sistem yazı tipleri kullanılır.
-- Veriler tarayıcı `localStorage` alanında saklanır; bu demo sunucuya veri göndermez.
+- Node.js **22.5+** (ör. Node 24) kurulu olmalıdır; haricî `npm install` gerektirmez (yerleşik `node:http` ve `node:sqlite` modüllerini kullanır).
+- Proje klasöründe sunucuyu başlatın:
+  ```bash
+  node server.js
+  ```
+- Tarayıcıda `http://localhost:3000` adresine gidin.
+- Tüm veriler (`questions`, `results`, `logs`, `classes`, `settings`) tek merkezî SQLite dosyasında (`data/ekrandan-hayata.db`) saklanır.
 
 ## Özellikler
 - Karşılama, isim, sınıf/şube seçimi
-- Sınıf seviyesine göre çoktan seçmeli test akışı, doğru/yanlış geri bildirimi
-- Puan, başarı yüzdesi, unvan ve sınıf sıralaması
-- Yönetici paneli: genel bakış, katılımcı listesi, sıralama, şube etkinleştirme, soru bankasını görüntüleme, ayarlar
-- Sonuçları CSV dışa aktarma
-- Mobil uyumlu cam efekti arayüz
-
-## Yönetici girişi
-Varsayılan PIN: `3579`. Yönetim panelindeki Ayarlar bölümünden değiştirilebilir.
-
-## Önemli farklar
-Bu proje, kaynak Expo/React Native uygulamasının web için yeniden yazılmış bir uyarlamasıdır; kaynak uygulamanın tüm native animasyonları, veritabanı/persist katmanı, PDF sertifika üretimi ve tüm yönetici alt ekranları birebir taşınmamıştır. Örnek soru havuzu, mobil kaynak dosyasındaki gerçek soru içeriğinden alınan soruların bir bölümünü içerir. Gerçek kullanım için sunucu tarafı kimlik doğrulama, yedekleme ve yetkilendirme eklenmelidir.
+- Açık kategorilerden ve seçili soru sayısından (4×25, 5×20 veya 10×10 = maks. 100 puan) rastgele soru seçimi
+- Doğru/yanlış geri bildirimi, toplam puan, unvan, sınıf sıralaması ve katılımcı kodu
+- Yönetici paneli (ad + PIN ile giriş; varsayılan PIN: `3579`):
+  - Genel bakış, katılımcı listesi (kod, puan, tekil silme, CSV dışa aktarma)
+  - Sıralamalarda öğrenciye tıklayarak yanlış/doğru şık ve cevap detaylarını inceleme
+  - Sınıf ve şube etkinleştirme
+  - Sınıflara ve kategorilere ayrılmış soru bankası (4 şıklı soru ekleme/silme, kategori aç/kapat, soru sayısı ayarı)
+  - Ayarlar ve yönetici adıyla kaydedilen **Loglar** kanalı

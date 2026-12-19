@@ -1,0 +1,12 @@
+{
+  "name": "ekrandan-hayata-web",
+  "version": "1.0.0",
+  "description": "Ekrandan Hayata — Bağımlılıkla Mücadele Farkındalık Web Uygulaması (Node.js + SQLite)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  }
+}
