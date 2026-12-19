@@ -1,4 +1,4 @@
-# Bilinçli Kahraman — Web Uyarlaması
+# Ekrandan Hayata — Web Uyarlaması
 
 Bu klasör, BMAPP-main mobil uygulamasının HTML/CSS/JavaScript ile hazırlanmış, tarayıcıda çalışan web uyarlamasıdır.
 
