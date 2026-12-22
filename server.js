@@ -94,13 +94,23 @@ db.exec(`
     name TEXT NOT NULL,
     name_key TEXT NOT NULL UNIQUE,
     pin_hash TEXT NOT NULL,
+    allowed_grades_json TEXT NOT NULL DEFAULT '[1,2,3,4]',
     created_at TEXT NOT NULL
   );
 
   CREATE INDEX IF NOT EXISTS idx_questions_grade ON questions(grade);
   CREATE INDEX IF NOT EXISTS idx_results_grade_score ON results(grade, score DESC, completed_at ASC);
+  CREATE INDEX IF NOT EXISTS idx_results_code ON results(UPPER(code));
   CREATE INDEX IF NOT EXISTS idx_logs_created ON logs(created_at ASC);
 `);
+
+// Safe migration for existing databases without allowed_grades_json column
+{
+  const cols = db.prepare('PRAGMA table_info(teachers)').all();
+  if (!cols.some(c => c.name === 'allowed_grades_json')) {
+    db.exec(`ALTER TABLE teachers ADD COLUMN allowed_grades_json TEXT NOT NULL DEFAULT '[1,2,3,4]'`);
+  }
+}
 
 function runTx(fn) {
   db.exec('BEGIN');
@@ -129,15 +139,18 @@ const stmt = {
   getQuestionMetaById: db.prepare('SELECT grade, topic, text FROM questions WHERE id = ?'),
   getQuestionCountsByTopic: db.prepare('SELECT grade, topic, COUNT(*) AS cnt FROM questions GROUP BY grade, topic'),
   insertQuestion: db.prepare('INSERT INTO questions (grade, topic, visual, text, options_json, correct, fact, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'),
+  updateQuestion: db.prepare('UPDATE questions SET grade = ?, topic = ?, visual = ?, text = ?, options_json = ?, correct = ?, fact = ? WHERE id = ?'),
   deleteQuestion: db.prepare('DELETE FROM questions WHERE id = ?'),
-  getTeachers: db.prepare('SELECT id, name, created_at AS createdAt FROM teachers ORDER BY created_at DESC'),
-  getTeacherByKey: db.prepare('SELECT id, name, pin_hash FROM teachers WHERE name_key = ?'),
-  getTeacherById: db.prepare('SELECT id, pin_hash FROM teachers WHERE id = ?'),
-  insertTeacher: db.prepare('INSERT INTO teachers (id, name, name_key, pin_hash, created_at) VALUES (?, ?, ?, ?, ?)'),
+  getTeachers: db.prepare('SELECT id, name, allowed_grades_json AS allowedGradesJson, created_at AS createdAt FROM teachers ORDER BY created_at DESC'),
+  getTeacherByKey: db.prepare('SELECT id, name, pin_hash, allowed_grades_json AS allowedGradesJson FROM teachers WHERE name_key = ?'),
+  getTeacherById: db.prepare('SELECT id, name, pin_hash, allowed_grades_json AS allowedGradesJson FROM teachers WHERE id = ?'),
+  insertTeacher: db.prepare('INSERT INTO teachers (id, name, name_key, pin_hash, allowed_grades_json, created_at) VALUES (?, ?, ?, ?, ?, ?)'),
   deleteTeacher: db.prepare('DELETE FROM teachers WHERE id = ?'),
   updateTeacherPin: db.prepare('UPDATE teachers SET pin_hash = ? WHERE id = ?'),
+  updateTeacherGrades: db.prepare('UPDATE teachers SET allowed_grades_json = ? WHERE id = ?'),
   getResultsAll: db.prepare('SELECT id, name, grade, section, score, max, correct, wrong, code, details_json, completed_at FROM results ORDER BY completed_at ASC'),
   getResultById: db.prepare('SELECT id, name, grade, section, score, max, code FROM results WHERE id = ?'),
+  getResultByCode: db.prepare('SELECT id, name, grade, section, score, max, correct, wrong, code, details_json, completed_at FROM results WHERE UPPER(code) = ? ORDER BY completed_at DESC LIMIT 1'),
   getGradeRanks: db.prepare('SELECT id FROM results WHERE grade = ? ORDER BY score DESC, completed_at ASC'),
   resultCount: db.prepare('SELECT COUNT(*) AS c FROM results'),
   insertResult: db.prepare('INSERT INTO results (id, name, grade, section, score, max, correct, wrong, code, details_json, completed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'),
@@ -204,11 +217,23 @@ function verifyPin(pin, storedHash) {
   return derived.length === keyBuf.length && crypto.timingSafeEqual(derived, keyBuf);
 }
 
-function createToken(adminName, role, teacherId = null) {
+function normalizeAllowedGrades(input) {
+  let arr = [];
+  if (typeof input === 'string') {
+    try { arr = JSON.parse(input); } catch {}
+  } else if (Array.isArray(input)) {
+    arr = input;
+  }
+  const clean = [...new Set(arr.map(Number).filter(g => [1, 2, 3, 4].includes(g)))].sort((a, b) => a - b);
+  return clean.length ? clean : [1, 2, 3, 4];
+}
+
+function createToken(adminName, role, teacherId = null, allowedGrades = [1, 2, 3, 4]) {
   const payload = Buffer.from(JSON.stringify({
     adminName,
     role,
     teacherId,
+    allowedGrades: normalizeAllowedGrades(allowedGrades),
     exp: Date.now() + 1000 * 60 * 60 * 12 // 12 hours
   })).toString('base64url');
   const sig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
@@ -230,6 +255,13 @@ function verifyToken(req) {
   try {
     const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
     if (!data.adminName || !data.role || data.exp < Date.now()) return null;
+    if (data.role === 'teacher' && data.teacherId) {
+      const t = stmt.getTeacherById.get(data.teacherId);
+      if (!t) return null;
+      data.allowedGrades = normalizeAllowedGrades(t.allowedGradesJson);
+    } else {
+      data.allowedGrades = [1, 2, 3, 4];
+    }
     return data;
   } catch {
     return null;
@@ -237,7 +269,12 @@ function verifyToken(req) {
 }
 
 function getAllTeachers() {
-  return stmt.getTeachers.all();
+  return stmt.getTeachers.all().map(t => ({
+    id: t.id,
+    name: t.name,
+    allowedGrades: normalizeAllowedGrades(t.allowedGradesJson),
+    createdAt: t.createdAt
+  }));
 }
 
 function mapQuestion(row) {
@@ -319,16 +356,95 @@ function getAdminPanelPayload(adminName) {
   };
 }
 
-function getAdminDashboardPayload(adminName) {
+function computeAnalytics(results, questionsByGrade) {
+  const topicLookup = new Map();
+  for (const g of [1, 2, 3, 4]) {
+    for (const q of (questionsByGrade[g] || [])) {
+      topicLookup.set(`${g}::${q.text}`, q.topic || 'ekran');
+    }
+    for (const sq of (SEED.byGrade[g] || [])) {
+      const k = `${g}::${sq.text}`;
+      if (!topicLookup.has(k)) topicLookup.set(k, sq.topic || 'ekran');
+    }
+  }
+
+  const catTotals = {};
+  for (const c of SEED.categories) {
+    catTotals[c.id] = { id: c.id, icon: c.icon, label: c.label, attempts: 0, correct: 0 };
+  }
+  const qStats = new Map();
+  const secTotals = new Map();
+
+  for (const r of results) {
+    const secKey = `${r.grade}/${r.section}`;
+    const secEntry = secTotals.get(secKey) || { grade: r.grade, section: r.section, count: 0, scoreSum: 0, maxSum: 0 };
+    secEntry.count++;
+    secEntry.scoreSum += r.score;
+    secEntry.maxSum += r.max || 100;
+    secTotals.set(secKey, secEntry);
+
+    for (const d of (r.details || [])) {
+      const topic = d.topic || topicLookup.get(`${r.grade}::${d.text}`) || 'ekran';
+      if (catTotals[topic]) {
+        catTotals[topic].attempts++;
+        if (d.isCorrect) catTotals[topic].correct++;
+      }
+      const qKey = `${r.grade}::${d.text}`;
+      const qEntry = qStats.get(qKey) || { grade: r.grade, visual: d.visual || '❓', text: d.text, attempts: 0, wrong: 0 };
+      qEntry.attempts++;
+      if (!d.isCorrect) qEntry.wrong++;
+      qStats.set(qKey, qEntry);
+    }
+  }
+
+  const categoryStats = Object.values(catTotals).map(c => ({
+    ...c,
+    rate: c.attempts ? Math.round((c.correct / c.attempts) * 100) : null
+  }));
+
+  const topWrongQuestions = [...qStats.values()]
+    .filter(q => q.wrong > 0)
+    .sort((a, b) => (b.wrong - a.wrong) || (b.wrong / b.attempts - a.wrong / a.attempts))
+    .slice(0, 5)
+    .map(q => ({ ...q, wrongRate: Math.round((q.wrong / q.attempts) * 100) }));
+
+  const sectionStats = [...secTotals.values()]
+    .sort((a, b) => a.grade - b.grade || a.section.localeCompare(b.section))
+    .map(s => ({
+      grade: s.grade,
+      section: s.section,
+      count: s.count,
+      avgPct: s.maxSum ? Math.round((s.scoreSum / s.maxSum) * 100) : 0
+    }));
+
+  return { categoryStats, topWrongQuestions, sectionStats };
+}
+
+function getAdminDashboardPayload(session) {
+  const allowed = normalizeAllowedGrades(session.allowedGrades);
+  const allowedSet = new Set(allowed);
   const qCount = getSetting('questionCount', DEFAULT_QUESTION_COUNT);
+  const allQuestions = getQuestionsByGrade();
+  const questionsByGrade = {
+    1: allowedSet.has(1) ? allQuestions[1] : [],
+    2: allowedSet.has(2) ? allQuestions[2] : [],
+    3: allowedSet.has(3) ? allQuestions[3] : [],
+    4: allowedSet.has(4) ? allQuestions[4] : []
+  };
+  const results = stmt.getResultsAll.all().map(mapResult).filter(r => allowedSet.has(r.grade));
+  const classes = getAllClasses().filter(c => allowedSet.has(c.grade));
+
   return {
-    adminName,
-    results: stmt.getResultsAll.all().map(mapResult),
-    classes: getAllClasses(),
-    questionsByGrade: getQuestionsByGrade(),
+    adminName: session.adminName,
+    allowedGrades: allowed,
+    results,
+    classes,
+    questionsByGrade,
     activeCategories: getSetting('activeCategories', DEFAULT_ACTIVE_CATEGORIES),
     questionCount: QUIZ_PRESETS.includes(qCount) ? qCount : DEFAULT_QUESTION_COUNT,
-    config: getSetting('config', DEFAULT_CONFIG)
+    config: getSetting('config', DEFAULT_CONFIG),
+    analytics: computeAnalytics(results, questionsByGrade),
+    lanUrls: getLanUrls(PORT)
   };
 }
 
@@ -384,7 +500,34 @@ const MIME = {
   '.ico': 'image/x-icon'
 };
 
-const PUBLIC_FILES = new Set(['index.html', 'app.js', 'style.css']);
+const PUBLIC_FILES = new Set(['index.html', 'app.js', 'style.css', 'qr.js']);
+
+const loginFailures = new Map();
+function getClientIp(req) {
+  return req.socket?.remoteAddress || 'unknown';
+}
+function checkLoginRateLimit(ip) {
+  const rec = loginFailures.get(ip);
+  if (!rec || !rec.blockedUntil) return 0;
+  const rem = Math.ceil((rec.blockedUntil - Date.now()) / 1000);
+  if (rem <= 0) {
+    loginFailures.delete(ip);
+    return 0;
+  }
+  return rem;
+}
+function recordLoginFailure(ip) {
+  const rec = loginFailures.get(ip) || { count: 0, blockedUntil: 0 };
+  rec.count++;
+  if (rec.count >= 5) {
+    rec.blockedUntil = Date.now() + 60 * 1000;
+    rec.count = 0;
+  }
+  loginFailures.set(ip, rec);
+}
+function clearLoginFailure(ip) {
+  loginFailures.delete(ip);
+}
 
 function serveStatic(reqPath, res) {
   const rel = reqPath === '/' ? 'index.html' : reqPath.replace(/^\/+/, '');
@@ -466,6 +609,7 @@ const server = http.createServer(async (req, res) => {
         if (isCorrect) correctCount++;
         details.push({
           visual: q.visual || '❓',
+          topic: q.topic || 'ekran',
           text: q.text,
           options: q.options,
           correct: q.correct,
@@ -498,7 +642,28 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 201, { result, rank });
     }
 
+    if (method === 'POST' && pathname === '/api/results/lookup') {
+      const body = await readJsonBody(req);
+      const code = String(body.code || '').trim().toUpperCase();
+      if (code.length < 4) {
+        return sendJson(res, 400, { error: 'Lütfen geçerli bir katılımcı kodu gir (ör. ABCD-1234).' });
+      }
+      const row = stmt.getResultByCode.get(code);
+      if (!row) {
+        return sendJson(res, 404, { error: 'Bu koda ait bir test sonucu bulunamadı.' });
+      }
+      const rankRows = stmt.getGradeRanks.all(row.grade);
+      const rank = rankRows.findIndex(r => r.id === row.id) + 1;
+      return sendJson(res, 200, { result: mapResult(row), rank });
+    }
+
     if (method === 'POST' && pathname === '/api/admin/login') {
+      const ip = getClientIp(req);
+      const waitSec = checkLoginRateLimit(ip);
+      if (waitSec > 0) {
+        return sendJson(res, 429, { error: `Çok fazla hatalı deneme yaptınız. Lütfen ${waitSec} saniye sonra tekrar deneyin.` });
+      }
+
       const body = await readJsonBody(req);
       const adminName = String(body.adminName || '').trim();
       const pin = String(body.pin || '');
@@ -507,20 +672,25 @@ const server = http.createServer(async (req, res) => {
       }
       if (adminName.toLowerCase() === 'admin') {
         if (pin !== ADMIN_LOGIN_PIN) {
+          recordLoginFailure(ip);
           return sendJson(res, 401, { error: 'PIN hatalı, tekrar dene.' });
         }
-        const token = createToken('Admin', 'admin', null);
-        return sendJson(res, 200, { token, adminName: 'Admin', role: 'admin' });
+        clearLoginFailure(ip);
+        const token = createToken('Admin', 'admin', null, [1, 2, 3, 4]);
+        return sendJson(res, 200, { token, adminName: 'Admin', role: 'admin', allowedGrades: [1, 2, 3, 4] });
       }
       const teacher = stmt.getTeacherByKey.get(adminName.toLowerCase());
       if (!teacher || !verifyPin(pin, teacher.pin_hash)) {
+        recordLoginFailure(ip);
         return sendJson(res, 401, { error: 'Öğretmen adı veya PIN hatalı.' });
       }
-      const token = createToken(teacher.name, 'teacher', teacher.id);
-      return sendJson(res, 200, { token, adminName: teacher.name, role: 'teacher' });
+      clearLoginFailure(ip);
+      const allowedGrades = normalizeAllowedGrades(teacher.allowedGradesJson);
+      const token = createToken(teacher.name, 'teacher', teacher.id, allowedGrades);
+      return sendJson(res, 200, { token, adminName: teacher.name, role: 'teacher', allowedGrades });
     }
 
-    // Protected Admin Panel endpoints (only Admin / 0920 — manages teachers only)
+    // Protected Admin Panel endpoints (only Admin / 0920 — manages teachers, logs & DB backup)
     if (pathname.startsWith('/api/admin-panel/')) {
       const session = verifyToken(req);
       if (!session) return sendJson(res, 401, { error: 'Oturum geçersiz veya süresi dolmuş.' });
@@ -530,10 +700,29 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, getAdminPanelPayload(session.adminName));
       }
 
+      if (method === 'GET' && pathname === '/api/admin-panel/backup') {
+        const stamp = new Date().toISOString().slice(0, 10);
+        const tmpFile = path.join(DATA_DIR, `_backup_${Date.now()}.db`);
+        try {
+          db.exec(`VACUUM INTO '${tmpFile.replaceAll("'", "''")}'`);
+          const buf = fs.readFileSync(tmpFile);
+          res.writeHead(200, {
+            'Content-Type': 'application/octet-stream',
+            'Content-Disposition': `attachment; filename="ekrandan-hayata-yedek-${stamp}.db"`,
+            'Content-Length': buf.length,
+            'Cache-Control': 'no-store'
+          });
+          return res.end(buf);
+        } finally {
+          try { if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile); } catch {}
+        }
+      }
+
       if (method === 'POST' && pathname === '/api/admin-panel/teachers') {
         const body = await readJsonBody(req);
         const name = String(body.name || '').trim();
         const pin = String(body.pin || '').trim();
+        const allowedGrades = normalizeAllowedGrades(body.allowedGrades);
         if (name.length < 2 || name.length > 40) {
           return sendJson(res, 400, { error: 'Öğretmen adı 2-40 karakter olmalıdır.' });
         }
@@ -547,8 +736,40 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 409, { error: 'Bu isimde bir öğretmen zaten kayıtlı.' });
         }
         const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-        stmt.insertTeacher.run(id, name, name.toLowerCase(), hashPin(pin), new Date().toISOString());
+        stmt.insertTeacher.run(id, name, name.toLowerCase(), hashPin(pin), JSON.stringify(allowedGrades), new Date().toISOString());
         return sendJson(res, 201, getAdminPanelPayload(session.adminName));
+      }
+
+      const tPinMatch = pathname.match(/^\/api\/admin-panel\/teachers\/([^/]+)\/reset-pin$/);
+      if (method === 'POST' && tPinMatch) {
+        const teacherId = decodeURIComponent(tPinMatch[1]);
+        const teacher = stmt.getTeacherById.get(teacherId);
+        if (!teacher) return sendJson(res, 404, { error: 'Öğretmen bulunamadı.' });
+        const body = await readJsonBody(req);
+        const newPin = String(body.newPin || '').trim();
+        if (!/^\d{4}$/.test(newPin)) {
+          return sendJson(res, 400, { error: 'Yeni PIN 4 rakamdan oluşmalıdır.' });
+        }
+        runTx(() => {
+          stmt.updateTeacherPin.run(hashPin(newPin), teacherId);
+          insertLog(session.adminName, 'pin_sifirlama', `"${teacher.name}" adlı öğretmenin PIN'i sıfırlandı.`);
+        });
+        return sendJson(res, 200, getAdminPanelPayload(session.adminName));
+      }
+
+      const tGradesMatch = pathname.match(/^\/api\/admin-panel\/teachers\/([^/]+)\/grades$/);
+      if (method === 'PUT' && tGradesMatch) {
+        const teacherId = decodeURIComponent(tGradesMatch[1]);
+        const teacher = stmt.getTeacherById.get(teacherId);
+        if (!teacher) return sendJson(res, 404, { error: 'Öğretmen bulunamadı.' });
+        const body = await readJsonBody(req);
+        const rawGrades = Array.isArray(body.allowedGrades) ? body.allowedGrades.map(Number).filter(g => [1, 2, 3, 4].includes(g)) : [];
+        if (!rawGrades.length) {
+          return sendJson(res, 400, { error: 'En az 1 sınıf yetkisi seçilmelidir.' });
+        }
+        const cleanGrades = normalizeAllowedGrades(rawGrades);
+        stmt.updateTeacherGrades.run(JSON.stringify(cleanGrades), teacherId);
+        return sendJson(res, 200, getAdminPanelPayload(session.adminName));
       }
 
       const tDelMatch = pathname.match(/^\/api\/admin-panel\/teachers\/([^/]+)$/);
@@ -568,8 +789,10 @@ const server = http.createServer(async (req, res) => {
       if (!session) return sendJson(res, 401, { error: 'Yönetici oturumu geçersiz veya süresi dolmuş.' });
       if (session.role !== 'teacher') return sendJson(res, 403, { error: 'Bu işlemler yalnızca Öğretmen Paneli içindir.' });
 
+      const allowedSet = new Set(normalizeAllowedGrades(session.allowedGrades));
+
       if (method === 'GET' && pathname === '/api/admin/dashboard') {
-        return sendJson(res, 200, getAdminDashboardPayload(session.adminName));
+        return sendJson(res, 200, getAdminDashboardPayload(session));
       }
 
       if (method === 'POST' && pathname === '/api/admin/questions') {
@@ -583,6 +806,7 @@ const server = http.createServer(async (req, res) => {
         const fact = String(body.fact || '').trim();
 
         if (![1, 2, 3, 4].includes(grade)) return sendJson(res, 400, { error: 'Geçersiz sınıf.' });
+        if (!allowedSet.has(grade)) return sendJson(res, 403, { error: `${grade}. sınıf için yetkiniz yok.` });
         if (!text) return sendJson(res, 400, { error: 'Lütfen soru metnini yaz.' });
         if (options.length !== 4 || options.some(o => !o)) {
           return sendJson(res, 400, { error: 'Lütfen 4 şıkkın tamamını (A, B, C, D) doldur.' });
@@ -595,7 +819,76 @@ const server = http.createServer(async (req, res) => {
           insertLog(session.adminName, 'soru_ekleme', `${grade}. sınıf · ${topicLabel} kategorisine soru eklendi: "${text}"`);
         });
 
-        return sendJson(res, 201, getAdminDashboardPayload(session.adminName));
+        return sendJson(res, 201, getAdminDashboardPayload(session));
+      }
+
+      const qEditMatch = pathname.match(/^\/api\/admin\/questions\/(\d+)$/);
+      if (method === 'PUT' && qEditMatch) {
+        const qId = Number(qEditMatch[1]);
+        const qRow = stmt.getQuestionMetaById.get(qId);
+        if (!qRow) return sendJson(res, 404, { error: 'Soru bulunamadı.' });
+        const body = await readJsonBody(req);
+        const grade = Number(body.grade);
+        const topic = VALID_TOPICS.has(body.topic) ? body.topic : 'ekran';
+        const visual = String(body.visual || '').trim() || '❓';
+        const text = String(body.text || '').trim();
+        const options = Array.isArray(body.options) ? body.options.map(o => String(o || '').trim()) : [];
+        const correct = Number(body.correct);
+        const fact = String(body.fact || '').trim();
+
+        if (![1, 2, 3, 4].includes(grade)) return sendJson(res, 400, { error: 'Geçersiz sınıf.' });
+        if (!allowedSet.has(qRow.grade) || !allowedSet.has(grade)) {
+          return sendJson(res, 403, { error: 'Bu sınıf seviyesi için yetkiniz yok.' });
+        }
+        if (!text) return sendJson(res, 400, { error: 'Lütfen soru metnini yaz.' });
+        if (options.length !== 4 || options.some(o => !o)) {
+          return sendJson(res, 400, { error: 'Lütfen 4 şıkkın tamamını (A, B, C, D) doldur.' });
+        }
+        if (![0, 1, 2, 3].includes(correct)) return sendJson(res, 400, { error: 'Lütfen doğru şıkkı seç.' });
+
+        const topicLabel = SEED.categories.find(c => c.id === topic)?.label || topic;
+        runTx(() => {
+          stmt.updateQuestion.run(grade, topic, visual, text, JSON.stringify(options), correct, fact, qId);
+          insertLog(session.adminName, 'soru_guncelleme', `${grade}. sınıf · ${topicLabel} sorusu güncellendi: "${text}"`);
+        });
+        return sendJson(res, 200, getAdminDashboardPayload(session));
+      }
+
+      if (method === 'POST' && pathname === '/api/admin/questions/import') {
+        const body = await readJsonBody(req);
+        const items = Array.isArray(body.questions) ? body.questions : [];
+        if (!items.length) return sendJson(res, 400, { error: 'İçe aktarılacak soru bulunamadı.' });
+        if (items.length > 500) return sendJson(res, 400, { error: 'Tek seferde en fazla 500 soru yüklenebilir.' });
+
+        const parsed = [];
+        for (let i = 0; i < items.length; i++) {
+          const it = items[i] || {};
+          const grade = Number(it.grade);
+          const topic = VALID_TOPICS.has(it.topic) ? it.topic : 'ekran';
+          const visual = String(it.visual || '').trim() || '❓';
+          const text = String(it.text || '').trim();
+          const options = Array.isArray(it.options) ? it.options.map(o => String(o || '').trim()) : [];
+          const correct = Number(it.correct);
+          const fact = String(it.fact || '').trim();
+
+          if (![1, 2, 3, 4].includes(grade)) return sendJson(res, 400, { error: `Satır ${i + 1}: Geçersiz sınıf (${it.grade}).` });
+          if (!allowedSet.has(grade)) return sendJson(res, 403, { error: `Satır ${i + 1}: ${grade}. sınıf için yetkiniz yok.` });
+          if (!text) return sendJson(res, 400, { error: `Satır ${i + 1}: Soru metni boş.` });
+          if (options.length !== 4 || options.some(o => !o)) {
+            return sendJson(res, 400, { error: `Satır ${i + 1}: 4 şık eksiksiz olmalıdır.` });
+          }
+          if (![0, 1, 2, 3].includes(correct)) return sendJson(res, 400, { error: `Satır ${i + 1}: Doğru şık 0-3 (veya A-D) olmalıdır.` });
+          parsed.push({ grade, topic, visual, text, options, correct, fact });
+        }
+
+        const now = new Date().toISOString();
+        runTx(() => {
+          for (const q of parsed) {
+            stmt.insertQuestion.run(q.grade, q.topic, q.visual, q.text, JSON.stringify(q.options), q.correct, q.fact, now);
+          }
+          insertLog(session.adminName, 'soru_ekleme', `Toplu soru yükleme ile ${parsed.length} soru eklendi.`);
+        });
+        return sendJson(res, 201, getAdminDashboardPayload(session));
       }
 
       const qDelMatch = pathname.match(/^\/api\/admin\/questions\/(\d+)$/);
@@ -603,12 +896,13 @@ const server = http.createServer(async (req, res) => {
         const qId = Number(qDelMatch[1]);
         const qRow = stmt.getQuestionMetaById.get(qId);
         if (!qRow) return sendJson(res, 404, { error: 'Soru bulunamadı.' });
+        if (!allowedSet.has(qRow.grade)) return sendJson(res, 403, { error: `${qRow.grade}. sınıf için yetkiniz yok.` });
         const topicLabel = SEED.categories.find(c => c.id === qRow.topic)?.label || qRow.topic;
         runTx(() => {
           stmt.deleteQuestion.run(qId);
           insertLog(session.adminName, 'soru_silme', `${qRow.grade}. sınıf · ${topicLabel} kategorisinden soru silindi: "${qRow.text}"`);
         });
-        return sendJson(res, 200, getAdminDashboardPayload(session.adminName));
+        return sendJson(res, 200, getAdminDashboardPayload(session));
       }
 
       if (method === 'POST' && pathname === '/api/admin/categories/toggle') {
@@ -623,7 +917,7 @@ const server = http.createServer(async (req, res) => {
         }
         cats[catId] = !currentOn;
         setSetting('activeCategories', cats);
-        return sendJson(res, 200, getAdminDashboardPayload(session.adminName));
+        return sendJson(res, 200, getAdminDashboardPayload(session));
       }
 
       if (method === 'POST' && pathname === '/api/admin/question-count') {
@@ -631,17 +925,18 @@ const server = http.createServer(async (req, res) => {
         const count = Number(body.count);
         if (!QUIZ_PRESETS.includes(count)) return sendJson(res, 400, { error: 'Geçersiz soru sayısı.' });
         setSetting('questionCount', count);
-        return sendJson(res, 200, getAdminDashboardPayload(session.adminName));
+        return sendJson(res, 200, getAdminDashboardPayload(session));
       }
 
       if (method === 'POST' && pathname === '/api/admin/classes/toggle') {
         const body = await readJsonBody(req);
         const grade = Number(body.grade);
         const section = String(body.section || '').trim();
+        if (!allowedSet.has(grade)) return sendJson(res, 403, { error: `${grade}. sınıf için yetkiniz yok.` });
         const row = stmt.getClassRow.get(grade, section);
         if (!row) return sendJson(res, 404, { error: 'Şube bulunamadı.' });
         stmt.updateClass.run(row.active ? 0 : 1, grade, section);
-        return sendJson(res, 200, getAdminDashboardPayload(session.adminName));
+        return sendJson(res, 200, getAdminDashboardPayload(session));
       }
 
       const resDelMatch = pathname.match(/^\/api\/admin\/results\/([^/]+)$/);
@@ -649,6 +944,7 @@ const server = http.createServer(async (req, res) => {
         const resultId = decodeURIComponent(resDelMatch[1]);
         const row = stmt.getResultById.get(resultId);
         if (!row) return sendJson(res, 404, { error: 'Katılımcı kaydı bulunamadı.' });
+        if (!allowedSet.has(row.grade)) return sendJson(res, 403, { error: `${row.grade}. sınıf için yetkiniz yok.` });
         runTx(() => {
           stmt.deleteResult.run(resultId);
           insertLog(
@@ -657,16 +953,25 @@ const server = http.createServer(async (req, res) => {
             `${row.name} (${row.grade}/${row.section}, Kod: ${row.code || '-'}, Puan: ${row.score}/${row.max}) anket sonucu silindi.`
           );
         });
-        return sendJson(res, 200, getAdminDashboardPayload(session.adminName));
+        return sendJson(res, 200, getAdminDashboardPayload(session));
       }
 
       if (method === 'POST' && pathname === '/api/admin/results/reset') {
-        const count = stmt.resultCount.get().c;
+        const gradesArr = [...allowedSet];
         runTx(() => {
-          stmt.deleteAllResults.run();
-          insertLog(session.adminName, 'toplu_silme', `Tüm test sonuçları silindi (${count} katılımcı kaydı).`);
+          let count = 0;
+          if (gradesArr.length === 4) {
+            count = stmt.resultCount.get().c;
+            stmt.deleteAllResults.run();
+            insertLog(session.adminName, 'toplu_silme', `Tüm test sonuçları silindi (${count} katılımcı kaydı).`);
+          } else {
+            const ph = gradesArr.map(() => '?').join(',');
+            count = db.prepare(`SELECT COUNT(*) AS c FROM results WHERE grade IN (${ph})`).get(...gradesArr).c;
+            db.prepare(`DELETE FROM results WHERE grade IN (${ph})`).run(...gradesArr);
+            insertLog(session.adminName, 'toplu_silme', `${gradesArr.join(', ')}. sınıf test sonuçları silindi (${count} katılımcı kaydı).`);
+          }
         });
-        return sendJson(res, 200, getAdminDashboardPayload(session.adminName));
+        return sendJson(res, 200, getAdminDashboardPayload(session));
       }
 
       if (method === 'PUT' && pathname === '/api/admin/settings') {
@@ -679,7 +984,7 @@ const server = http.createServer(async (req, res) => {
           prefix: curConfig.prefix || 'BEUN'
         };
         setSetting('config', nextConfig);
-        return sendJson(res, 200, getAdminDashboardPayload(session.adminName));
+        return sendJson(res, 200, getAdminDashboardPayload(session));
       }
 
       if (method === 'POST' && pathname === '/api/admin/reset-pin') {
