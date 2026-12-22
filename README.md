@@ -15,9 +15,10 @@ Bu klasör, bağımlılıkla mücadele farkındalık projesi için hazırlanmı�
 - Karşılama, isim, sınıf/şube seçimi
 - Açık kategorilerden ve seçili soru sayısından (4×25, 5×20 veya 10×10 = maks. 100 puan) rastgele soru seçimi
 - Doğru/yanlış geri bildirimi, toplam puan, unvan, sınıf sıralaması ve katılımcı kodu
-- Yönetici paneli (ad + PIN ile giriş; varsayılan PIN: `3579`):
+- **Admin Paneli** (`Admin` kullanıcı adı ile öğretmen ekleme/silme ve öğretmen işlem **Logları**)
+- **Öğretmen Paneli** (Admin tarafından eklenen öğretmen adı ve PIN'i ile giriş):
   - Genel bakış, katılımcı listesi (kod, puan, tekil silme, CSV dışa aktarma)
   - Sıralamalarda öğrenciye tıklayarak yanlış/doğru şık ve cevap detaylarını inceleme
   - Sınıf ve şube etkinleştirme
   - Sınıflara ve kategorilere ayrılmış soru bankası (4 şıklı soru ekleme/silme, kategori aç/kapat, soru sayısı ayarı)
-  - Ayarlar ve yönetici adıyla kaydedilen **Loglar** kanalı
+  - Ayarlar (genel bilgiler ve mevcut PIN doğrulamalı şifre/PIN sıfırlama)

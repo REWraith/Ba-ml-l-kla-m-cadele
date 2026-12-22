@@ -4,10 +4,18 @@ const ADMIN_TOKEN_KEY = 'ekrandan-hayata-admin-token';
 const MAX_QUIZ_SCORE = 100;
 const QUIZ_PRESETS = [4, 5, 10];
 const DEFAULT_QUESTION_COUNT = 4;
+const QUESTION_CATEGORIES = [
+  { id: 'ekran', icon: '📱', label: 'Ekran Bağımlılığı' },
+  { id: 'sigara', icon: '🚭', label: 'Sigara ve Zararlı Maddeler' },
+  { id: 'teknoloji', icon: '🧠', label: 'Bilinçli Teknoloji' },
+  { id: 'guvenlik', icon: '🛡️', label: 'Güvenli Seçimler' },
+  { id: 'yapayzeka', icon: '🤖', label: 'Bilinçli Yapay Zekâ' }
+];
 
 let db = {
   results: [],
   logs: [],
+  teachers: [],
   classes: [],
   questionsByGrade: { 1: [], 2: [], 3: [], 4: [] },
   activeCategories: { ekran: true, sigara: true, teknoloji: false, guvenlik: false, yapayzeka: false },
@@ -37,7 +45,9 @@ let state = {
   result: null,
   resultRank: 1,
   adminTab: 'overview',
+  adminPanelTab: 'users',
   admin: false,
+  adminRole: '',
   adminName: '',
   showAddQuestion: false,
   adminQuestionGrade: 1,
@@ -48,26 +58,32 @@ let state = {
 
 const root = $('#app');
 
-function getAdminToken() {
-  try { return sessionStorage.getItem(ADMIN_TOKEN_KEY) || ''; } catch { return ''; }
+function getSession(key) {
+  try { return sessionStorage.getItem(key) || ''; } catch { return ''; }
 }
-function setAdminToken(token) {
+function setSession(key, val) {
   try {
-    if (token) sessionStorage.setItem(ADMIN_TOKEN_KEY, token);
-    else sessionStorage.removeItem(ADMIN_TOKEN_KEY);
+    if (val) sessionStorage.setItem(key, val);
+    else sessionStorage.removeItem(key);
   } catch {}
+}
+function clearAdminSession() {
+  setSession(ADMIN_TOKEN_KEY, '');
+  setSession('eh_admin_open', '');
+  setSession('eh_admin_role', '');
+  state.admin = false;
+  state.adminRole = '';
 }
 
 async function api(url, opts = {}) {
   const headers = { 'Content-Type': 'application/json', ...(opts.headers || {}) };
-  const token = getAdminToken();
+  const token = getSession(ADMIN_TOKEN_KEY);
   if (token) headers.Authorization = `Bearer ${token}`;
   const res = await fetch(url, { ...opts, headers });
   let data = {};
   try { data = await res.json(); } catch {}
-  if (res.status === 401 && url.startsWith('/api/admin/') && url !== '/api/admin/login') {
-    setAdminToken('');
-    state.admin = false;
+  if (res.status === 401 && (url.startsWith('/api/admin/') || url.startsWith('/api/admin-panel/')) && url !== '/api/admin/login') {
+    clearAdminSession();
     state.screen = 'admin-login';
     render();
     throw new Error(data.error || 'Yönetici oturumu sona erdi.');
@@ -87,7 +103,6 @@ function applyPublicPayload(p) {
 function applyAdminPayload(p) {
   if (p.adminName) state.adminName = p.adminName;
   if (Array.isArray(p.results)) db.results = p.results;
-  if (Array.isArray(p.logs)) db.logs = p.logs;
   if (Array.isArray(p.classes)) db.classes = p.classes;
   if (p.questionsByGrade) db.questionsByGrade = p.questionsByGrade;
   if (p.activeCategories) db.activeCategories = p.activeCategories;
@@ -112,18 +127,27 @@ async function boot() {
   try {
     const pub = await api('/api/public');
     applyPublicPayload(pub);
-    if (getAdminToken()) {
+    if (getSession(ADMIN_TOKEN_KEY)) {
+      const savedRole = getSession('eh_admin_role');
+      const keepOpen = getSession('eh_admin_open') === '1';
       try {
-        const dash = await api('/api/admin/dashboard');
-        applyAdminPayload(dash);
-        state.admin = true;
-        if (sessionStorage.getItem('eh_admin_open') === '1') {
-          state.screen = 'admin';
+        if (savedRole === 'admin') {
+          const ap = await api('/api/admin-panel/teachers');
+          db.teachers = ap.teachers || [];
+          db.logs = ap.logs || [];
+          state.admin = true;
+          state.adminRole = 'admin';
+          state.adminName = ap.adminName || 'Admin';
+          if (keepOpen) state.screen = 'admin-panel';
+        } else {
+          const dash = await api('/api/admin/dashboard');
+          applyAdminPayload(dash);
+          state.admin = true;
+          state.adminRole = 'teacher';
+          if (keepOpen) state.screen = 'admin';
         }
       } catch {
-        setAdminToken('');
-        sessionStorage.removeItem('eh_admin_open');
-        state.admin = false;
+        clearAdminSession();
       }
     }
   } catch (err) {
@@ -176,17 +200,24 @@ function render() {
     case 'question': return questionScreen();
     case 'result': return resultScreen();
     case 'admin-login': return adminLogin();
+    case 'admin-panel': return adminPanelScreen();
     case 'admin': return adminScreen();
     default: welcome();
   }
 }
 
 function welcome() {
-  shell(`<div class="hero"><div class="hero-emoji">🌈</div><span class="eyebrow">Küçük adımlar, güçlü seçimler</span><h1>Bilgiyle güçlen,<br>ekrandan hayata katıl!</h1><p class="muted">Eğlenceli sorularla sağlıklı ve güvenli seçimleri keşfetmeye hazır mısın?</p></div><div class="card center"><div class="stats"><div class="stat"><strong>🎯</strong><span>Eğlenceli mini test</span></div><div class="stat"><strong>🏆</strong><span>Sana özel unvan</span></div></div><div class="actions"><button class="btn" onclick="state.screen='name';render()">HAYDİ BAŞLAYALIM →</button><button class="btn ghost" onclick="state.screen=state.admin?'admin':'admin-login';render()">${state.admin ? '⚙️ Yönetim paneli' : '⚙️ Yönetici girişi'}</button></div></div>`);
+  const panelBtn = state.admin
+    ? (state.adminRole === 'admin' ? "state.screen='admin-panel';render()" : "state.screen='admin';render()")
+    : "state.screen='admin-login';render()";
+  const panelLabel = state.admin
+    ? (state.adminRole === 'admin' ? '⚙️ Admin paneli' : '⚙️ Öğretmen paneli')
+    : '⚙️ Yönetici girişi';
+  shell(`<div class="hero"><div class="hero-emoji">🌈</div><span class="eyebrow">Küçük adımlar, güçlü seçimler</span><h1>Bilgiyle güçlen,<br>ekrandan hayata katıl!</h1><p class="muted">Eğlenceli sorularla sağlıklı ve güvenli seçimleri keşfetmeye hazır mısın?</p></div><div class="card center"><div class="stats"><div class="stat"><strong>🎯</strong><span>Eğlenceli mini test</span></div><div class="stat"><strong>🏆</strong><span>Sana özel unvan</span></div></div><div class="actions"><button class="btn" onclick="state.screen='name';render()">HAYDİ BAŞLAYALIM →</button><button class="btn ghost" onclick="${panelBtn}">${panelLabel}</button></div></div>`);
 }
 
 function nameScreen() {
-  shell(`<div class="hero"><div class="hero-emoji">👋</div><h1>Merhaba!</h1><p class="muted">Adın veya lakabın ne?</p></div><div class="card"><div class="field"><label for="name">Adın veya lakabın</label><input id="name" maxlength="20" placeholder="Örn: Efe" value="${esc(state.name)}" autocomplete="given-name"><span class="hint">Bu ad sonuç ekranında ve sıralamada görünecek.</span><div id="nameError" class="error"></div></div><button class="btn" onclick="continueName()">DEVAM ET →</button><p class="tiny center" style="margin:14px 0 0">Yöneticiysen ad alanına <b>admin</b> yazabilirsin.</p></div>`, true);
+  shell(`<div class="hero"><div class="hero-emoji">👋</div><h1>Merhaba!</h1><p class="muted">Adın veya lakabın ne?</p></div><div class="card"><div class="field"><label for="name">Adın veya lakabın</label><input id="name" maxlength="20" placeholder="Örn: Efe" value="${esc(state.name)}" autocomplete="given-name"><span class="hint">Bu ad sonuç ekranında ve sıralamada görünecek.</span><div id="nameError" class="error"></div></div><button class="btn" onclick="continueName()">DEVAM ET →</button></div>`, true);
   $('#name').focus();
 }
 
@@ -235,7 +266,6 @@ async function beginQuiz() {
     state.answers = [];
     state.selected = null;
     state.feedback = null;
-    state.started = Date.now();
     state.screen = 'question';
     render();
   } catch (err) {
@@ -310,7 +340,7 @@ function resultScreen() {
 }
 
 function adminLogin() {
-  shell(`<div class="hero"><div class="hero-emoji">🔐</div><h1>Yönetici girişi</h1><p class="muted">Yönetim paneline erişmek için adını ve PIN kodunu gir.</p></div><div class="card"><form onsubmit="event.preventDefault();loginAdmin()"><div class="field"><label for="adminNameInput">Yönetici adın</label><input id="adminNameInput" maxlength="40" placeholder="Örn: Ahmet Yılmaz" value="${esc(state.adminName)}" autocomplete="name"></div><div class="field"><label for="pin">4 haneli PIN</label><input id="pin" type="password" inputmode="numeric" maxlength="4" placeholder="••••" autocomplete="current-password"></div><div id="pinError" class="error"></div><button id="adminLoginBtn" class="btn">GİRİŞ YAP</button></form><p class="tiny center" style="margin-top:14px">Varsayılan PIN: 3579</p></div>`, true);
+  shell(`<div class="hero"><div class="hero-emoji">🔐</div><h1>Yönetici girişi</h1><p class="muted">Panele erişmek için adını ve 4 haneli PIN kodunu gir.</p></div><div class="card"><form onsubmit="event.preventDefault();loginAdmin()"><div class="field"><label for="adminNameInput">Yönetici adın</label><input id="adminNameInput" maxlength="40" placeholder="Adını yaz..." value="${esc(state.adminName)}" autocomplete="name"></div><div class="field"><label for="pin">4 haneli PIN</label><input id="pin" type="password" inputmode="numeric" maxlength="4" placeholder="••••" autocomplete="current-password"></div><div id="pinError" class="error" style="margin-bottom:10px"></div><button id="adminLoginBtn" class="btn">GİRİŞ YAP</button></form></div>`, true);
   ($('#adminNameInput').value ? $('#pin') : $('#adminNameInput')).focus();
 }
 
@@ -318,7 +348,7 @@ async function loginAdmin() {
   const adminName = ($('#adminNameInput')?.value || '').trim();
   const pin = $('#pin')?.value || '';
   if (adminName.length < 2) {
-    $('#pinError').textContent = 'Lütfen yönetici adını yaz (en az 2 karakter).';
+    $('#pinError').textContent = 'Lütfen adını yaz (en az 2 karakter).';
     $('#adminNameInput')?.focus();
     return;
   }
@@ -329,15 +359,28 @@ async function loginAdmin() {
       method: 'POST',
       body: JSON.stringify({ adminName, pin })
     });
-    setAdminToken(auth.token);
-    try { sessionStorage.setItem('eh_admin_open', '1'); } catch {}
+    setSession(ADMIN_TOKEN_KEY, auth.token);
+    setSession('eh_admin_open', '1');
+    setSession('eh_admin_role', auth.role);
+    state.admin = true;
+    state.adminRole = auth.role;
+    state.adminName = auth.adminName;
+    state.selectedRankId = null;
+
+    if (auth.role === 'admin') {
+      const ap = await api('/api/admin-panel/teachers');
+      db.teachers = ap.teachers || [];
+      db.logs = ap.logs || [];
+      state.screen = 'admin-panel';
+      state.adminPanelTab = 'users';
+      render();
+      return;
+    }
+
     const dash = await api('/api/admin/dashboard');
     applyAdminPayload(dash);
-    state.admin = true;
-    state.adminName = auth.adminName;
     state.screen = 'admin';
     state.adminTab = 'overview';
-    state.selectedRankId = null;
     render();
   } catch (err) {
     $('#pinError').textContent = err.message || 'Giriş başarısız.';
@@ -346,17 +389,94 @@ async function loginAdmin() {
 }
 
 function logoutAdmin() {
-  setAdminToken('');
-  try { sessionStorage.removeItem('eh_admin_open'); } catch {}
-  state.admin = false;
+  clearAdminSession();
   state.selectedRankId = null;
   state.screen = 'welcome';
   render();
 }
 
+function logActionBadge(action) {
+  const map = {
+    tekil_silme: ['single', 'Tekil Silme'],
+    toplu_silme: ['bulk', 'Toplu Silme'],
+    soru_ekleme: ['qadd', 'Soru Ekleme'],
+    soru_silme: ['qdel', 'Soru Silme']
+  };
+  const [cls, label] = map[action] || ['single', action || 'İşlem'];
+  return `<span class="log-badge ${cls}">${esc(label)}</span>`;
+}
+
+function adminPanelScreen() {
+  if (!state.admin || state.adminRole !== 'admin') {
+    state.screen = 'admin-login';
+    return render();
+  }
+  const apTabs = [['users', '👥 Kullanıcılar'], ['logs', '📜 Loglar']];
+  let content = '';
+
+  if (state.adminPanelTab === 'logs') {
+    const logRows = (db.logs || []).slice().reverse();
+    content = `<div class="card"><div class="topline"><h2>İşlem Logları</h2><span class="pill">${logRows.length} kayıt</span></div><p class="muted">Öğretmenlerin soru ekleme, soru silme, katılımcı anketi silme ve tüm verileri sıfırlama işlemleri burada kaydedilir.</p><div class="table-wrap"><table><thead><tr><th>Öğretmen</th><th>İşlem</th><th>Detay</th><th>Tarih / Saat</th></tr></thead><tbody>${logRows.map(l => `<tr><td><b>${esc(l.adminName || 'Öğretmen')}</b></td><td>${logActionBadge(l.action)}</td><td style="white-space:normal;min-width:220px">${esc(l.detail)}</td><td>${new Date(l.createdAt).toLocaleString('tr-TR')}</td></tr>`).join('')}</tbody></table>${logRows.length ? '' : '<div class="empty">Henüz kayıtlı işlem logu bulunmuyor.</div>'}</div></div>`;
+  } else {
+    const teachers = db.teachers || [];
+    const listHtml = teachers.length
+      ? `<div class="table-wrap"><table><thead><tr><th>Öğretmen Adı</th><th>Eklenme Tarihi</th><th>İşlem</th></tr></thead><tbody>${teachers.map(t => `<tr><td><b>${esc(t.name)}</b></td><td>${new Date(t.createdAt).toLocaleString('tr-TR')}</td><td><button type="button" class="btn-del" onclick="deleteTeacher('${esc(t.id)}')">🗑️ Sil</button></td></tr>`).join('')}</tbody></table></div>`
+      : '<div class="empty">Henüz kayıtlı öğretmen yok. Yukarıdan yeni öğretmen ekleyebilirsin.</div>';
+    content = `<div class="card"><div class="topline"><h2>Kullanıcılar (Öğretmenler)</h2><span class="pill">${teachers.length} öğretmen</span></div><p class="muted">Buradan Öğretmen Paneline giriş yapabilecek öğretmenleri ekleyebilir veya silebilirsin.</p><form class="q-form" onsubmit="event.preventDefault();addTeacher()"><h3>Yeni Öğretmen Ekle</h3><div class="q-form-row"><div class="field"><label for="teacherName">Öğretmen adı</label><input id="teacherName" maxlength="40" placeholder="Örn: Selin Hoca"></div><div class="field"><label for="teacherPin">4 haneli PIN</label><input id="teacherPin" type="password" inputmode="numeric" maxlength="4" placeholder="••••"></div></div><div id="teacherFormError" class="error" style="margin-bottom:10px"></div><button id="addTeacherBtn" type="submit" class="btn">ÖĞRETMEN EKLE</button></form>${listHtml}</div>`;
+  }
+
+  root.innerHTML = topbar() + `<div class="topline"><div><div class="eyebrow">YÖNETİM · ${esc(state.adminName || 'Admin')}</div><h2>Admin Paneli</h2></div><button class="btn secondary" style="width:auto;min-height:40px;padding:8px 12px" onclick="logoutAdmin()">Çıkış</button></div><div class="admin-layout"><nav class="side-nav">${apTabs.map(t => `<button class="nav-btn ${state.adminPanelTab === t[0] ? 'active' : ''}" onclick="selectAdminPanelTab('${t[0]}')">${t[1]}</button>`).join('')}</nav><section>${content}</section></div><div class="footer-note">Admin görünümü · Veriler merkezî SQLite veritabanında saklanır<div class="footer-uni">${esc(db.config?.university || 'Zonguldak Bülent Ecevit Üniversitesi')}</div></div>`;
+}
+
+async function selectAdminPanelTab(tab) {
+  state.adminPanelTab = tab;
+  render();
+  try {
+    const ap = await api('/api/admin-panel/teachers');
+    db.teachers = ap.teachers || [];
+    db.logs = ap.logs || [];
+    render();
+  } catch {}
+}
+
+async function addTeacher() {
+  const name = ($('#teacherName')?.value || '').trim();
+  const pin = ($('#teacherPin')?.value || '').trim();
+  const err = $('#teacherFormError');
+  if (name.length < 2) { err.textContent = 'Lütfen öğretmen adını yaz (en az 2 karakter).'; $('#teacherName')?.focus(); return; }
+  if (name.toLowerCase() === 'admin') { err.textContent = '"Admin" adı kullanılamaz.'; $('#teacherName')?.focus(); return; }
+  if (!/^\d{4}$/.test(pin)) { err.textContent = 'Lütfen 4 rakamdan oluşan bir PIN gir.'; $('#teacherPin')?.focus(); return; }
+  const btn = $('#addTeacherBtn');
+  if (btn) { btn.disabled = true; btn.textContent = 'EKLENİYOR...'; }
+  try {
+    const res = await api('/api/admin-panel/teachers', {
+      method: 'POST',
+      body: JSON.stringify({ name, pin })
+    });
+    db.teachers = res.teachers || [];
+    db.logs = res.logs || db.logs;
+    render();
+  } catch (e) {
+    err.textContent = e.message || 'Öğretmen eklenemedi.';
+    if (btn) { btn.disabled = false; btn.textContent = 'ÖĞRETMEN EKLE'; }
+  }
+}
+
+async function deleteTeacher(id) {
+  const t = (db.teachers || []).find(x => x.id === id);
+  if (!t) return;
+  if (!confirm(`"${t.name}" adlı öğretmen silinsin mi?`)) return;
+  try {
+    const res = await api(`/api/admin-panel/teachers/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    db.teachers = res.teachers || [];
+    db.logs = res.logs || db.logs;
+    render();
+  } catch (err) { alert(err.message); }
+}
+
 function adminScreen() {
-  if (!state.admin) { state.screen = 'admin-login'; return render(); }
-  const tabs = [['overview', '📊 Genel Bakış'], ['participants', '👥 Katılımcılar'], ['ranking', '🏆 Sıralamalar'], ['classes', '🏫 Sınıflar'], ['questions', '📝 Sorular'], ['settings', '⚙️ Ayarlar'], ['logs', '📜 Loglar']];
+  if (!state.admin || state.adminRole !== 'teacher') { state.screen = 'admin-login'; return render(); }
+  const tabs = [['overview', '📊 Genel Bakış'], ['participants', '👥 Katılımcılar'], ['ranking', '🏆 Sıralamalar'], ['classes', '🏫 Sınıflar'], ['questions', '📝 Sorular'], ['settings', '⚙️ Ayarlar']];
   const total = db.results.length;
   const avg = total ? Math.round(db.results.reduce((s, r) => s + r.score, 0) / total) : 0;
   let content = '';
@@ -400,15 +520,10 @@ function adminScreen() {
   }
 
   if (state.adminTab === 'settings') {
-    content = `<div class="card"><h2>Uygulama ayarları</h2>${quizPresetControl()}<div class="field"><label for="project">Proje adı</label><input id="project" value="${esc(db.config.project)}"></div><div class="field"><label for="university">Kurum</label><input id="university" value="${esc(db.config.university)}"></div><div class="field"><label for="period">Dönem</label><input id="period" value="${esc(db.config.period)}"></div><div class="field"><label for="newPin">Yeni Yönetici PIN (değiştirmek için 4 rakam gir)</label><input id="newPin" type="password" maxlength="4" value="" placeholder="Boş bırakılırsa mevcut PIN korunur"></div><button class="btn" onclick="saveSettings()">AYARLARI KAYDET</button><hr style="border:0;border-top:1px solid #e9edf7;margin:22px 0"><button class="btn secondary" onclick="resetData()">Tüm test sonuçlarını sil</button></div>`;
+    content = `<div class="card"><h2>Uygulama ayarları</h2>${quizPresetControl()}<div class="field"><label for="project">Proje adı</label><input id="project" value="${esc(db.config.project)}"></div><div class="field"><label for="university">Kurum</label><input id="university" value="${esc(db.config.university)}"></div><div class="field"><label for="period">Dönem</label><input id="period" value="${esc(db.config.period)}"></div><button class="btn" onclick="saveSettings()">AYARLARI KAYDET</button><form class="q-form" style="margin-top:22px" onsubmit="event.preventDefault();resetMyPin()"><h3>🔐 Şifremi (PIN) Sıfırla</h3><div class="field"><label for="currentPin">Mevcut PIN</label><input id="currentPin" type="password" inputmode="numeric" maxlength="4" placeholder="••••" autocomplete="current-password"></div><div class="q-form-row" style="grid-template-columns:1fr 1fr"><div class="field"><label for="resetNewPin">Yeni PIN (4 rakam)</label><input id="resetNewPin" type="password" inputmode="numeric" maxlength="4" placeholder="••••" autocomplete="new-password"></div><div class="field"><label for="resetNewPinConfirm">Yeni PIN Tekrar</label><input id="resetNewPinConfirm" type="password" inputmode="numeric" maxlength="4" placeholder="••••" autocomplete="new-password"></div></div><div id="pinResetMsg" class="error" style="margin-bottom:10px"></div><button id="resetPinBtn" type="submit" class="btn">ŞİFREMİ SIFIRLA</button></form><hr style="border:0;border-top:1px solid #e9edf7;margin:22px 0"><button class="btn secondary" onclick="resetData()">Tüm test sonuçlarını sil</button></div>`;
   }
 
-  if (state.adminTab === 'logs') {
-    const logRows = db.logs.slice().reverse();
-    content = `<div class="card"><div class="topline"><h2>İşlem Logları</h2><span class="pill">${logRows.length} kayıt</span></div><p class="muted">Katılımcı anketi silme ve tüm verileri sıfırlama işlemleri silen yönetici adıyla burada kaydedilir.</p><div class="table-wrap"><table><thead><tr><th>Yönetici</th><th>İşlem</th><th>Detay</th><th>Tarih / Saat</th></tr></thead><tbody>${logRows.map(l => `<tr><td><b>${esc(l.adminName || 'Yönetici')}</b></td><td><span class="log-badge ${l.action === 'toplu_silme' ? 'bulk' : 'single'}">${l.action === 'toplu_silme' ? 'Toplu Silme' : 'Tekil Silme'}</span></td><td style="white-space:normal;min-width:220px">${esc(l.detail)}</td><td>${new Date(l.createdAt).toLocaleString('tr-TR')}</td></tr>`).join('')}</tbody></table>${logRows.length ? '' : '<div class="empty">Henüz silme işlemi logu bulunmuyor.</div>'}</div></div>`;
-  }
-
-  root.innerHTML = topbar() + `<div class="topline"><div><div class="eyebrow">YÖNETİM · ${esc(state.adminName || 'Yönetici')}</div><h2>Yönetim Paneli</h2></div><button class="btn secondary" style="width:auto;min-height:40px;padding:8px 12px" onclick="logoutAdmin()">Çıkış</button></div><div class="admin-layout"><nav class="side-nav">${tabs.map(t => `<button class="nav-btn ${state.adminTab === t[0] ? 'active' : ''}" onclick="selectAdminTab('${t[0]}')">${t[1]}</button>`).join('')}</nav><section>${content}</section></div><div class="footer-note">Yönetici görünümü · Veriler merkezî SQLite veritabanında saklanır<div class="footer-uni">${esc(db.config?.university || 'Zonguldak Bülent Ecevit Üniversitesi')}</div></div>`;
+  root.innerHTML = topbar() + `<div class="topline"><div><div class="eyebrow">ÖĞRETMEN · ${esc(state.adminName || 'Öğretmen')}</div><h2>Öğretmen Paneli</h2></div><button class="btn secondary" style="width:auto;min-height:40px;padding:8px 12px" onclick="logoutAdmin()">Çıkış</button></div><div class="admin-layout"><nav class="side-nav">${tabs.map(t => `<button class="nav-btn ${state.adminTab === t[0] ? 'active' : ''}" onclick="selectAdminTab('${t[0]}')">${t[1]}</button>`).join('')}</nav><section>${content}</section></div><div class="footer-note">Öğretmen görünümü · Veriler merkezî SQLite veritabanında saklanır<div class="footer-uni">${esc(db.config?.university || 'Zonguldak Bülent Ecevit Üniversitesi')}</div></div>`;
   if (state.adminTab === 'ranking') renderRanking();
 }
 
@@ -545,17 +660,43 @@ async function saveSettings() {
   const project = $('#project').value;
   const university = $('#university').value;
   const period = $('#period').value;
-  const newPin = $('#newPin').value.trim();
-  if (newPin && !/^\d{4}$/.test(newPin)) { alert('PIN 4 rakamdan oluşmalı.'); return; }
   try {
     const dash = await api('/api/admin/settings', {
       method: 'PUT',
-      body: JSON.stringify({ project, university, period, newPin })
+      body: JSON.stringify({ project, university, period })
     });
     applyAdminPayload(dash);
     alert('Ayarlar veritabanına kaydedildi.');
     render();
   } catch (err) { alert(err.message); }
+}
+
+async function resetMyPin() {
+  const currentPin = ($('#currentPin')?.value || '').trim();
+  const newPin = ($('#resetNewPin')?.value || '').trim();
+  const confirmPin = ($('#resetNewPinConfirm')?.value || '').trim();
+  const msg = $('#pinResetMsg');
+  msg.className = 'error';
+  if (!/^\d{4}$/.test(currentPin)) { msg.textContent = 'Mevcut PIN 4 rakamdan oluşmalıdır.'; $('#currentPin')?.focus(); return; }
+  if (!/^\d{4}$/.test(newPin)) { msg.textContent = 'Yeni PIN 4 rakamdan oluşmalıdır.'; $('#resetNewPin')?.focus(); return; }
+  if (newPin !== confirmPin) { msg.textContent = 'Yeni PIN ve tekrarı eşleşmiyor.'; $('#resetNewPinConfirm')?.focus(); return; }
+  const btn = $('#resetPinBtn');
+  if (btn) { btn.disabled = true; btn.textContent = 'GÜNCELLENİYOR...'; }
+  try {
+    const res = await api('/api/admin/reset-pin', {
+      method: 'POST',
+      body: JSON.stringify({ currentPin, newPin, confirmPin })
+    });
+    $('#currentPin').value = '';
+    $('#resetNewPin').value = '';
+    $('#resetNewPinConfirm').value = '';
+    msg.className = 'ok-msg';
+    msg.textContent = res.message || 'PIN kodun başarıyla güncellendi.';
+  } catch (err) {
+    msg.className = 'error';
+    msg.textContent = err.message || 'PIN güncellenemedi.';
+  }
+  if (btn) { btn.disabled = false; btn.textContent = 'ŞİFREMİ SIFIRLA'; }
 }
 
 async function resetData() {

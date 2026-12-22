@@ -16,6 +16,7 @@ const DB_PATH = process.env.DB_PATH || path.join(DATA_DIR, 'ekrandan-hayata.db')
 const MAX_QUIZ_SCORE = 100;
 const QUIZ_PRESETS = [4, 5, 10];
 const DEFAULT_QUESTION_COUNT = 4;
+const ADMIN_LOGIN_PIN = process.env.ADMIN_PIN || '0920';
 const DEFAULT_ACTIVE_CATEGORIES = { ekran: true, sigara: true, teknoloji: false, guvenlik: false, yapayzeka: false };
 const DEFAULT_CONFIG = {
   project: 'Bağımlılıkla Mücadele Farkındalık Projesi',
@@ -87,76 +88,127 @@ db.exec(`
     detail TEXT NOT NULL,
     created_at TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS teachers (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    name_key TEXT NOT NULL UNIQUE,
+    pin_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_questions_grade ON questions(grade);
+  CREATE INDEX IF NOT EXISTS idx_results_grade_score ON results(grade, score DESC, completed_at ASC);
+  CREATE INDEX IF NOT EXISTS idx_logs_created ON logs(created_at ASC);
 `);
 
+function runTx(fn) {
+  db.exec('BEGIN');
+  try {
+    const out = fn();
+    db.exec('COMMIT');
+    return out;
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
+
+const stmt = {
+  getSetting: db.prepare('SELECT value FROM settings WHERE key = ?'),
+  setSetting: db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'),
+  classCount: db.prepare('SELECT COUNT(*) AS c FROM classes'),
+  insertClass: db.prepare('INSERT INTO classes (grade, section, active) VALUES (?, ?, 1)'),
+  getClasses: db.prepare('SELECT grade, section, active FROM classes ORDER BY grade, section'),
+  getClassRow: db.prepare('SELECT active FROM classes WHERE grade = ? AND section = ?'),
+  updateClass: db.prepare('UPDATE classes SET active = ? WHERE grade = ? AND section = ?'),
+  questionCount: db.prepare('SELECT COUNT(*) AS c FROM questions'),
+  getQuestionsAll: db.prepare('SELECT id, grade, topic, visual, text, options_json, correct, fact FROM questions ORDER BY grade, id'),
+  getQuestionsByGrade: db.prepare('SELECT id, grade, topic, visual, text, options_json, correct, fact FROM questions WHERE grade = ?'),
+  getQuestionById: db.prepare('SELECT id, grade, topic, visual, text, options_json, correct, fact FROM questions WHERE id = ?'),
+  getQuestionMetaById: db.prepare('SELECT grade, topic, text FROM questions WHERE id = ?'),
+  getQuestionCountsByTopic: db.prepare('SELECT grade, topic, COUNT(*) AS cnt FROM questions GROUP BY grade, topic'),
+  insertQuestion: db.prepare('INSERT INTO questions (grade, topic, visual, text, options_json, correct, fact, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'),
+  deleteQuestion: db.prepare('DELETE FROM questions WHERE id = ?'),
+  getTeachers: db.prepare('SELECT id, name, created_at AS createdAt FROM teachers ORDER BY created_at DESC'),
+  getTeacherByKey: db.prepare('SELECT id, name, pin_hash FROM teachers WHERE name_key = ?'),
+  getTeacherById: db.prepare('SELECT id, pin_hash FROM teachers WHERE id = ?'),
+  insertTeacher: db.prepare('INSERT INTO teachers (id, name, name_key, pin_hash, created_at) VALUES (?, ?, ?, ?, ?)'),
+  deleteTeacher: db.prepare('DELETE FROM teachers WHERE id = ?'),
+  updateTeacherPin: db.prepare('UPDATE teachers SET pin_hash = ? WHERE id = ?'),
+  getResultsAll: db.prepare('SELECT id, name, grade, section, score, max, correct, wrong, code, details_json, completed_at FROM results ORDER BY completed_at ASC'),
+  getResultById: db.prepare('SELECT id, name, grade, section, score, max, code FROM results WHERE id = ?'),
+  getGradeRanks: db.prepare('SELECT id FROM results WHERE grade = ? ORDER BY score DESC, completed_at ASC'),
+  resultCount: db.prepare('SELECT COUNT(*) AS c FROM results'),
+  insertResult: db.prepare('INSERT INTO results (id, name, grade, section, score, max, correct, wrong, code, details_json, completed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'),
+  deleteResult: db.prepare('DELETE FROM results WHERE id = ?'),
+  deleteAllResults: db.prepare('DELETE FROM results'),
+  getLogs: db.prepare('SELECT id, admin_name AS adminName, action, detail, created_at AS createdAt FROM logs ORDER BY created_at ASC'),
+  insertLog: db.prepare('INSERT INTO logs (id, admin_name, action, detail, created_at) VALUES (?, ?, ?, ?, ?)')
+};
+
 function getSetting(key, fallback) {
-  const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(key);
+  const row = stmt.getSetting.get(key);
   if (!row) return fallback;
   try { return JSON.parse(row.value); } catch { return row.value; }
 }
 
 function setSetting(key, value) {
-  db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
-    .run(key, JSON.stringify(value));
+  stmt.setSetting.run(key, JSON.stringify(value));
 }
 
 function seedDatabaseIfNeeded() {
   if (!getSetting('sessionSecret', null)) {
     setSetting('sessionSecret', crypto.randomBytes(32).toString('hex'));
   }
-  if (!getSetting('adminPin', null)) setSetting('adminPin', '3579');
   if (!getSetting('config', null)) setSetting('config', DEFAULT_CONFIG);
   if (!getSetting('questionCount', null)) setSetting('questionCount', DEFAULT_QUESTION_COUNT);
   if (!getSetting('activeCategories', null)) setSetting('activeCategories', DEFAULT_ACTIVE_CATEGORIES);
 
-  const classCount = db.prepare('SELECT COUNT(*) AS c FROM classes').get().c;
-  if (classCount === 0) {
-    const insClass = db.prepare('INSERT INTO classes (grade, section, active) VALUES (?, ?, 1)');
-    db.exec('BEGIN');
-    try {
+  if (stmt.classCount.get().c === 0) {
+    runTx(() => {
       for (let g = 1; g <= 4; g++) {
-        for (let j = 0; j < 8; j++) {
-          insClass.run(g, String.fromCharCode(65 + j));
-        }
+        for (let j = 0; j < 8; j++) stmt.insertClass.run(g, String.fromCharCode(65 + j));
       }
-      db.exec('COMMIT');
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
-    }
+    });
   }
 
-  const seeded = getSetting('questionsSeeded', false);
-  const qCount = db.prepare('SELECT COUNT(*) AS c FROM questions').get().c;
-  if (!seeded && qCount === 0) {
-    const insQ = db.prepare(`
-      INSERT INTO questions (grade, topic, visual, text, options_json, correct, fact, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `);
+  if (!getSetting('questionsSeeded', false) && stmt.questionCount.get().c === 0) {
     const now = new Date().toISOString();
-    db.exec('BEGIN');
-    try {
+    runTx(() => {
       for (const g of [1, 2, 3, 4]) {
         for (const q of (SEED.byGrade[g] || [])) {
-          insQ.run(q.grade, q.topic || 'ekran', q.visual || '❓', q.text, JSON.stringify(q.options), q.correct, q.fact || '', now);
+          stmt.insertQuestion.run(q.grade, q.topic || 'ekran', q.visual || '❓', q.text, JSON.stringify(q.options), q.correct, q.fact || '', now);
         }
       }
-      db.exec('COMMIT');
       setSetting('questionsSeeded', true);
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
-    }
+    });
   }
 }
 
 seedDatabaseIfNeeded();
 const SESSION_SECRET = getSetting('sessionSecret', '');
 
-// Token signing & verification (persists across server restarts)
-function createToken(adminName) {
+// PIN hashing & Token signing
+function hashPin(pin) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(String(pin), salt, 32).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+function verifyPin(pin, storedHash) {
+  const [salt, keyHex] = String(storedHash || '').split(':');
+  if (!salt || !keyHex) return false;
+  const derived = crypto.scryptSync(String(pin), salt, 32);
+  const keyBuf = Buffer.from(keyHex, 'hex');
+  return derived.length === keyBuf.length && crypto.timingSafeEqual(derived, keyBuf);
+}
+
+function createToken(adminName, role, teacherId = null) {
   const payload = Buffer.from(JSON.stringify({
     adminName,
+    role,
+    teacherId,
     exp: Date.now() + 1000 * 60 * 60 * 12 // 12 hours
   })).toString('base64url');
   const sig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
@@ -177,11 +229,15 @@ function verifyToken(req) {
   }
   try {
     const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
-    if (!data.adminName || data.exp < Date.now()) return null;
+    if (!data.adminName || !data.role || data.exp < Date.now()) return null;
     return data;
   } catch {
     return null;
   }
+}
+
+function getAllTeachers() {
+  return stmt.getTeachers.all();
 }
 
 function mapQuestion(row) {
@@ -216,15 +272,12 @@ function mapResult(row) {
 }
 
 function getAllClasses() {
-  return db.prepare('SELECT grade, section, active FROM classes ORDER BY grade, section')
-    .all()
-    .map(c => ({ grade: c.grade, section: c.section, active: !!c.active }));
+  return stmt.getClasses.all().map(c => ({ grade: c.grade, section: c.section, active: !!c.active }));
 }
 
 function getQuestionsByGrade() {
   const grouped = { 1: [], 2: [], 3: [], 4: [] };
-  const rows = db.prepare('SELECT * FROM questions ORDER BY grade, id').all();
-  for (const r of rows) {
+  for (const r of stmt.getQuestionsAll.all()) {
     if (grouped[r.grade]) grouped[r.grade].push(mapQuestion(r));
   }
   return grouped;
@@ -232,14 +285,19 @@ function getQuestionsByGrade() {
 
 function getActiveCountsByGrade() {
   const activeCats = getSetting('activeCategories', DEFAULT_ACTIVE_CATEGORIES);
-  const byGrade = getQuestionsByGrade();
-  const counts = {};
-  for (const g of [1, 2, 3, 4]) {
-    const list = byGrade[g] || [];
-    const active = list.filter(q => activeCats[q.topic || 'ekran'] !== false);
-    counts[g] = active.length || list.length;
+  const totals = { 1: 0, 2: 0, 3: 0, 4: 0 };
+  const actives = { 1: 0, 2: 0, 3: 0, 4: 0 };
+  for (const row of stmt.getQuestionCountsByTopic.all()) {
+    if (!(row.grade in totals)) continue;
+    totals[row.grade] += row.cnt;
+    if (activeCats[row.topic || 'ekran'] !== false) actives[row.grade] += row.cnt;
   }
-  return counts;
+  return {
+    1: actives[1] || totals[1],
+    2: actives[2] || totals[2],
+    3: actives[3] || totals[3],
+    4: actives[4] || totals[4]
+  };
 }
 
 function getPublicPayload() {
@@ -253,14 +311,19 @@ function getPublicPayload() {
   };
 }
 
+function getAdminPanelPayload(adminName) {
+  return {
+    adminName,
+    teachers: getAllTeachers(),
+    logs: stmt.getLogs.all()
+  };
+}
+
 function getAdminDashboardPayload(adminName) {
-  const results = db.prepare('SELECT * FROM results ORDER BY completed_at ASC').all().map(mapResult);
-  const logs = db.prepare('SELECT id, admin_name AS adminName, action, detail, created_at AS createdAt FROM logs ORDER BY created_at ASC').all();
   const qCount = getSetting('questionCount', DEFAULT_QUESTION_COUNT);
   return {
     adminName,
-    results,
-    logs,
+    results: stmt.getResultsAll.all().map(mapResult),
     classes: getAllClasses(),
     questionsByGrade: getQuestionsByGrade(),
     activeCategories: getSetting('activeCategories', DEFAULT_ACTIVE_CATEGORIES),
@@ -280,8 +343,7 @@ function shuffleArray(arr) {
 
 function insertLog(adminName, action, detail) {
   const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-  db.prepare('INSERT INTO logs (id, admin_name, action, detail, created_at) VALUES (?, ?, ?, ?, ?)')
-    .run(id, adminName, action, detail, new Date().toISOString());
+  stmt.insertLog.run(id, adminName, action, detail, new Date().toISOString());
 }
 
 function sendJson(res, status, data) {
@@ -322,10 +384,14 @@ const MIME = {
   '.ico': 'image/x-icon'
 };
 
+const PUBLIC_FILES = new Set(['index.html', 'app.js', 'style.css']);
+
 function serveStatic(reqPath, res) {
-  const rel = reqPath === '/' ? '/index.html' : reqPath;
+  const rel = reqPath === '/' ? 'index.html' : reqPath.replace(/^\/+/, '');
   const safePath = path.normalize(path.join(ROOT_DIR, rel));
-  if (!safePath.startsWith(ROOT_DIR) || safePath.startsWith(DATA_DIR) || path.basename(safePath) === 'server.js') {
+  const relNorm = path.relative(ROOT_DIR, safePath).replaceAll('\\', '/');
+  const allowed = PUBLIC_FILES.has(relNorm) || relNorm.startsWith('assets/');
+  if (!allowed || relNorm.startsWith('..')) {
     res.writeHead(403);
     return res.end('Forbidden');
   }
@@ -334,7 +400,11 @@ function serveStatic(reqPath, res) {
       res.writeHead(404);
       return res.end('Not found');
     }
-    res.writeHead(200, { 'Content-Type': MIME[path.extname(safePath)] || 'application/octet-stream' });
+    const ext = path.extname(safePath);
+    res.writeHead(200, {
+      'Content-Type': MIME[ext] || 'application/octet-stream',
+      'Cache-Control': relNorm.startsWith('assets/') ? 'public, max-age=86400' : 'no-cache'
+    });
     res.end(data);
   });
 }
@@ -356,7 +426,7 @@ const server = http.createServer(async (req, res) => {
       if (![1, 2, 3, 4].includes(grade)) return sendJson(res, 400, { error: 'Geçersiz sınıf seviyesi.' });
 
       const activeCats = getSetting('activeCategories', DEFAULT_ACTIVE_CATEGORIES);
-      const allGrade = db.prepare('SELECT * FROM questions WHERE grade = ? ORDER BY id').all(grade).map(mapQuestion);
+      const allGrade = stmt.getQuestionsByGrade.all(grade).map(mapQuestion);
       let pool = allGrade.filter(q => activeCats[q.topic || 'ekran'] !== false);
       if (!pool.length) pool = allGrade;
 
@@ -384,12 +454,11 @@ const server = http.createServer(async (req, res) => {
       const targetCount = QUIZ_PRESETS.includes(qCountSetting) ? qCountSetting : DEFAULT_QUESTION_COUNT;
       const pts = MAX_QUIZ_SCORE / targetCount;
 
-      const getQ = db.prepare('SELECT * FROM questions WHERE id = ?');
       const details = [];
       let correctCount = 0;
 
       for (const item of answers) {
-        const row = item.questionId ? getQ.get(Number(item.questionId)) : null;
+        const row = item.questionId ? stmt.getQuestionById.get(Number(item.questionId)) : null;
         const q = row ? mapQuestion(row) : (item.fallback || null);
         if (!q) continue;
         const selected = Number.isInteger(item.selected) ? item.selected : -1;
@@ -414,12 +483,9 @@ const server = http.createServer(async (req, res) => {
       const code = Math.random().toString(36).slice(2, 6).toUpperCase() + '-' + Math.random().toString(36).slice(2, 6).toUpperCase();
       const completedAt = new Date().toISOString();
 
-      db.prepare(`
-        INSERT INTO results (id, name, grade, section, score, max, correct, wrong, code, details_json, completed_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(id, name, grade, section, score, max, correctCount, details.length - correctCount, code, JSON.stringify(details), completedAt);
+      stmt.insertResult.run(id, name, grade, section, score, max, correctCount, details.length - correctCount, code, JSON.stringify(details), completedAt);
 
-      const rankRows = db.prepare('SELECT id FROM results WHERE grade = ? ORDER BY score DESC, completed_at ASC').all(grade);
+      const rankRows = stmt.getGradeRanks.all(grade);
       const rank = rankRows.findIndex(r => r.id === id) + 1;
 
       const result = {
@@ -439,17 +505,68 @@ const server = http.createServer(async (req, res) => {
       if (adminName.length < 2) {
         return sendJson(res, 400, { error: 'Lütfen yönetici adını yaz (en az 2 karakter).' });
       }
-      if (pin !== String(getSetting('adminPin', '3579'))) {
-        return sendJson(res, 401, { error: 'PIN hatalı, tekrar dene.' });
+      if (adminName.toLowerCase() === 'admin') {
+        if (pin !== ADMIN_LOGIN_PIN) {
+          return sendJson(res, 401, { error: 'PIN hatalı, tekrar dene.' });
+        }
+        const token = createToken('Admin', 'admin', null);
+        return sendJson(res, 200, { token, adminName: 'Admin', role: 'admin' });
       }
-      const token = createToken(adminName);
-      return sendJson(res, 200, { token, adminName });
+      const teacher = stmt.getTeacherByKey.get(adminName.toLowerCase());
+      if (!teacher || !verifyPin(pin, teacher.pin_hash)) {
+        return sendJson(res, 401, { error: 'Öğretmen adı veya PIN hatalı.' });
+      }
+      const token = createToken(teacher.name, 'teacher', teacher.id);
+      return sendJson(res, 200, { token, adminName: teacher.name, role: 'teacher' });
     }
 
-    // Protected admin endpoints
+    // Protected Admin Panel endpoints (only Admin / 0920 — manages teachers only)
+    if (pathname.startsWith('/api/admin-panel/')) {
+      const session = verifyToken(req);
+      if (!session) return sendJson(res, 401, { error: 'Oturum geçersiz veya süresi dolmuş.' });
+      if (session.role !== 'admin') return sendJson(res, 403, { error: 'Bu alana yalnızca Admin erişebilir.' });
+
+      if (method === 'GET' && (pathname === '/api/admin-panel/teachers' || pathname === '/api/admin-panel/dashboard')) {
+        return sendJson(res, 200, getAdminPanelPayload(session.adminName));
+      }
+
+      if (method === 'POST' && pathname === '/api/admin-panel/teachers') {
+        const body = await readJsonBody(req);
+        const name = String(body.name || '').trim();
+        const pin = String(body.pin || '').trim();
+        if (name.length < 2 || name.length > 40) {
+          return sendJson(res, 400, { error: 'Öğretmen adı 2-40 karakter olmalıdır.' });
+        }
+        if (name.toLowerCase() === 'admin') {
+          return sendJson(res, 400, { error: '"Admin" adı sistem yöneticisine ayrılmıştır.' });
+        }
+        if (!/^\d{4}$/.test(pin)) {
+          return sendJson(res, 400, { error: 'PIN 4 rakamdan oluşmalıdır.' });
+        }
+        if (stmt.getTeacherByKey.get(name.toLowerCase())) {
+          return sendJson(res, 409, { error: 'Bu isimde bir öğretmen zaten kayıtlı.' });
+        }
+        const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+        stmt.insertTeacher.run(id, name, name.toLowerCase(), hashPin(pin), new Date().toISOString());
+        return sendJson(res, 201, getAdminPanelPayload(session.adminName));
+      }
+
+      const tDelMatch = pathname.match(/^\/api\/admin-panel\/teachers\/([^/]+)$/);
+      if (method === 'DELETE' && tDelMatch) {
+        const teacherId = decodeURIComponent(tDelMatch[1]);
+        if (!stmt.getTeacherById.get(teacherId)) return sendJson(res, 404, { error: 'Öğretmen bulunamadı.' });
+        stmt.deleteTeacher.run(teacherId);
+        return sendJson(res, 200, getAdminPanelPayload(session.adminName));
+      }
+
+      return sendJson(res, 404, { error: 'Bilinmeyen admin paneli uç noktası.' });
+    }
+
+    // Protected Öğretmen Paneli endpoints
     if (pathname.startsWith('/api/admin/')) {
       const session = verifyToken(req);
       if (!session) return sendJson(res, 401, { error: 'Yönetici oturumu geçersiz veya süresi dolmuş.' });
+      if (session.role !== 'teacher') return sendJson(res, 403, { error: 'Bu işlemler yalnızca Öğretmen Paneli içindir.' });
 
       if (method === 'GET' && pathname === '/api/admin/dashboard') {
         return sendJson(res, 200, getAdminDashboardPayload(session.adminName));
@@ -472,10 +589,11 @@ const server = http.createServer(async (req, res) => {
         }
         if (![0, 1, 2, 3].includes(correct)) return sendJson(res, 400, { error: 'Lütfen doğru şıkkı seç.' });
 
-        db.prepare(`
-          INSERT INTO questions (grade, topic, visual, text, options_json, correct, fact, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(grade, topic, visual, text, JSON.stringify(options), correct, fact, new Date().toISOString());
+        const topicLabel = SEED.categories.find(c => c.id === topic)?.label || topic;
+        runTx(() => {
+          stmt.insertQuestion.run(grade, topic, visual, text, JSON.stringify(options), correct, fact, new Date().toISOString());
+          insertLog(session.adminName, 'soru_ekleme', `${grade}. sınıf · ${topicLabel} kategorisine soru eklendi: "${text}"`);
+        });
 
         return sendJson(res, 201, getAdminDashboardPayload(session.adminName));
       }
@@ -483,7 +601,13 @@ const server = http.createServer(async (req, res) => {
       const qDelMatch = pathname.match(/^\/api\/admin\/questions\/(\d+)$/);
       if (method === 'DELETE' && qDelMatch) {
         const qId = Number(qDelMatch[1]);
-        db.prepare('DELETE FROM questions WHERE id = ?').run(qId);
+        const qRow = stmt.getQuestionMetaById.get(qId);
+        if (!qRow) return sendJson(res, 404, { error: 'Soru bulunamadı.' });
+        const topicLabel = SEED.categories.find(c => c.id === qRow.topic)?.label || qRow.topic;
+        runTx(() => {
+          stmt.deleteQuestion.run(qId);
+          insertLog(session.adminName, 'soru_silme', `${qRow.grade}. sınıf · ${topicLabel} kategorisinden soru silindi: "${qRow.text}"`);
+        });
         return sendJson(res, 200, getAdminDashboardPayload(session.adminName));
       }
 
@@ -514,44 +638,34 @@ const server = http.createServer(async (req, res) => {
         const body = await readJsonBody(req);
         const grade = Number(body.grade);
         const section = String(body.section || '').trim();
-        const row = db.prepare('SELECT active FROM classes WHERE grade = ? AND section = ?').get(grade, section);
+        const row = stmt.getClassRow.get(grade, section);
         if (!row) return sendJson(res, 404, { error: 'Şube bulunamadı.' });
-        db.prepare('UPDATE classes SET active = ? WHERE grade = ? AND section = ?').run(row.active ? 0 : 1, grade, section);
+        stmt.updateClass.run(row.active ? 0 : 1, grade, section);
         return sendJson(res, 200, getAdminDashboardPayload(session.adminName));
       }
 
       const resDelMatch = pathname.match(/^\/api\/admin\/results\/([^/]+)$/);
       if (method === 'DELETE' && resDelMatch) {
         const resultId = decodeURIComponent(resDelMatch[1]);
-        const row = db.prepare('SELECT * FROM results WHERE id = ?').get(resultId);
+        const row = stmt.getResultById.get(resultId);
         if (!row) return sendJson(res, 404, { error: 'Katılımcı kaydı bulunamadı.' });
-        db.exec('BEGIN');
-        try {
-          db.prepare('DELETE FROM results WHERE id = ?').run(resultId);
+        runTx(() => {
+          stmt.deleteResult.run(resultId);
           insertLog(
             session.adminName,
             'tekil_silme',
             `${row.name} (${row.grade}/${row.section}, Kod: ${row.code || '-'}, Puan: ${row.score}/${row.max}) anket sonucu silindi.`
           );
-          db.exec('COMMIT');
-        } catch (err) {
-          db.exec('ROLLBACK');
-          throw err;
-        }
+        });
         return sendJson(res, 200, getAdminDashboardPayload(session.adminName));
       }
 
       if (method === 'POST' && pathname === '/api/admin/results/reset') {
-        const count = db.prepare('SELECT COUNT(*) AS c FROM results').get().c;
-        db.exec('BEGIN');
-        try {
-          db.prepare('DELETE FROM results').run();
+        const count = stmt.resultCount.get().c;
+        runTx(() => {
+          stmt.deleteAllResults.run();
           insertLog(session.adminName, 'toplu_silme', `Tüm test sonuçları silindi (${count} katılımcı kaydı).`);
-          db.exec('COMMIT');
-        } catch (err) {
-          db.exec('ROLLBACK');
-          throw err;
-        }
+        });
         return sendJson(res, 200, getAdminDashboardPayload(session.adminName));
       }
 
@@ -564,15 +678,30 @@ const server = http.createServer(async (req, res) => {
           period: String(body.period ?? curConfig.period).trim(),
           prefix: curConfig.prefix || 'BEUN'
         };
-        if (body.newPin !== undefined && body.newPin !== '') {
-          const p = String(body.newPin);
-          if (!/^\d{4}$/.test(p)) {
-            return sendJson(res, 400, { error: 'PIN 4 rakamdan oluşmalı.' });
-          }
-          setSetting('adminPin', p);
-        }
         setSetting('config', nextConfig);
         return sendJson(res, 200, getAdminDashboardPayload(session.adminName));
+      }
+
+      if (method === 'POST' && pathname === '/api/admin/reset-pin') {
+        const body = await readJsonBody(req);
+        const currentPin = String(body.currentPin || '');
+        const newPin = String(body.newPin || '');
+        const confirmPin = String(body.confirmPin || '');
+        if (!/^\d{4}$/.test(currentPin)) {
+          return sendJson(res, 400, { error: 'Mevcut PIN 4 rakamdan oluşmalıdır.' });
+        }
+        if (!/^\d{4}$/.test(newPin)) {
+          return sendJson(res, 400, { error: 'Yeni PIN 4 rakamdan oluşmalıdır.' });
+        }
+        if (newPin !== confirmPin) {
+          return sendJson(res, 400, { error: 'Yeni PIN ve tekrarı eşleşmiyor.' });
+        }
+        const teacher = session.teacherId ? stmt.getTeacherById.get(session.teacherId) : null;
+        if (!teacher || !verifyPin(currentPin, teacher.pin_hash)) {
+          return sendJson(res, 400, { error: 'Mevcut PIN hatalı.' });
+        }
+        stmt.updateTeacherPin.run(hashPin(newPin), teacher.id);
+        return sendJson(res, 200, { ok: true, message: 'PIN kodun başarıyla güncellendi.' });
       }
 
       return sendJson(res, 404, { error: 'Bilinmeyen yönetici uç noktası.' });
